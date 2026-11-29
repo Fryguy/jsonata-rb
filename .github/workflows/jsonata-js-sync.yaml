@@ -1,7 +1,7 @@
 name: jsonata-js sync
 # When jsonata-js master moves, port each new jsonata-js commit as its own commit (bumping the vendor/jsonata-js
 # submodule, and having Claude port any src/ and test/ changes, following AGENTS.md), and open or update a PR from
-# the jsonata-js-sync branch, rebased onto master. The steps are in bin/jsonata-js-sync.
+# the jsonata-js-sync branch, rebased onto master. The steps are in lib/tasks/jsonata_js_sync.rb.
 on:
   schedule:
   - cron: '30 6 * * *' # daily at 06:30 (UTC)
@@ -24,16 +24,15 @@ jobs:
     - uses: actions/checkout@v7
       with:
         fetch-depth: 0 # the full history, to rebase the sync branch onto
-        # Keep the token out of .git/config, so Claude cannot push; bin/jsonata-js-sync pushes explicitly
+        # Keep the token out of .git/config, so Claude cannot push; the sync task pushes explicitly
         persist-credentials: false
-    - name: Check for jsonata-js changes
-      id: check
-      run: bin/jsonata-js-sync check
     - uses: ruby/setup-ruby@v1
-      if: steps.check.outputs.sync == 'true'
       with:
         ruby-version: '3.1' # the oldest supported version, so the port does not use newer syntax
         bundler-cache: true
+    - name: Check for jsonata-js changes
+      id: check
+      run: bundle exec rake jsonata_js:sync:check
     - name: Install Claude Code
       if: steps.check.outputs.sync == 'true'
       run: npm install --global @anthropic-ai/claude-code
@@ -41,4 +40,4 @@ jobs:
       if: steps.check.outputs.sync == 'true'
       env:
         ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      run: bin/jsonata-js-sync sync
+      run: bundle exec rake jsonata_js:sync

@@ -6,8 +6,8 @@ AllCops:
 Rails:
   Enabled: false
 
-# lib/ is ported from jsonata-js and keeps the structure, names and comments of the JS code, so it stays
-# diffable with upstream (see AGENTS.md). These cops restructure the code or rename things away from the JS.
+# lib/ (other than lib/tasks) is ported from jsonata-js and keeps the structure, names and comments of the JS code,
+# so it stays diffable with upstream (see AGENTS.md). These cops restructure the code or rename things away from the JS.
 Lint/DuplicateBranch:
   Enabled: false
 Naming/MethodParameterName:

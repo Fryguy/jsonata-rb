@@ -2,7 +2,7 @@ name: jsonata-js tags
 # When jsonata-js tags a release on master, give the commit that syncs that jsonata-js commit the same tag. Every
 # tag is checked on every run, so tags added later to older jsonata-js commits are picked up too. This does not
 # release the gem; instead, it opens an issue for each new tag that pings the code owners. The steps are in
-# bin/jsonata-js-sync.
+# lib/tasks/jsonata_js_tags.rb.
 on:
   push:
     branches:
@@ -24,7 +24,11 @@ jobs:
       with:
         fetch-depth: 0 # the full history and tags, to find the commits that sync each jsonata-js tag
         persist-credentials: false
+    - uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: '3.1'
+        bundler-cache: true
     - name: Tag jsonata-js releases
       env:
         GH_TOKEN: ${{ github.token }}
-      run: bin/jsonata-js-sync tag
+      run: bundle exec rake jsonata_js:tags

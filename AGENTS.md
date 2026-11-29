@@ -5,8 +5,9 @@ the decisions behind the port and how JavaScript semantics are emulated in Ruby.
 
 ## Ground rules
 
-- **Port, don't invent.** Every change to `lib/` should correspond to code in `vendor/jsonata-js/src`. When a
-  test fails, find how jsonata-js does it and port that, rather than writing a new solution that happens to pass.
+- **Port, don't invent.** Every change to `lib/` (other than the rake tasks in `lib/tasks`) should correspond to
+  code in `vendor/jsonata-js/src`. When a test fails, find how jsonata-js does it and port that, rather than
+  writing a new solution that happens to pass.
 - **Keep the structure diffable.** Ruby files mirror the JS files: same function order, same names (snake_case),
   same comments (including the JSDoc text and TODOs). Ruby-only code is marked with a comment such as
   `(Ruby specific)` or `(jsonata-js: <original construct>)`, so it is clear what is a deviation.
