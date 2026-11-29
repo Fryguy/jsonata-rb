@@ -140,7 +140,7 @@ Then:
 bundle install
 bundle exec rspec                         # run all tests
 GROUP=hof-map,regex bundle exec rspec     # run specific test-suite groups
-bundle exec rake console                  # interactive console
+bin/console                               # interactive console
 bundle exec rubocop                       # lint
 ```
 
