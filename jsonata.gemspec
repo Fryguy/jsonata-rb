@@ -10,13 +10,13 @@ Gem::Specification.new do |spec|
 
   spec.summary = 'JSONata query and transformation language for Ruby'
   spec.description = 'A Ruby port of jsonata-js, the reference implementation of JSONata - a lightweight query and transformation language for JSON data'
-  spec.homepage = 'https://github.com/yourusername/jsonata-rb'
+  spec.homepage = 'https://github.com/Fryguy/jsonata-rb'
   spec.license = 'MIT'
   spec.required_ruby_version = '>= 3.1.0'
 
   spec.metadata['homepage_uri'] = spec.homepage
   spec.metadata['source_code_uri'] = spec.homepage
-  spec.metadata['changelog_uri'] = "#{spec.homepage}/blob/main/CHANGELOG.md"
+  spec.metadata['changelog_uri'] = "#{spec.homepage}/blob/master/CHANGELOG.md"
   spec.metadata['rubygems_mfa_required'] = 'true'
 
   # Specify which files should be added to the gem when it is released.

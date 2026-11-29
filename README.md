@@ -194,6 +194,10 @@ For consistency, the gem's version follows the jsonata-js version it is ported f
 implements the same language and passes the same test suite as jsonata-js 2.2.2. Releases that contain only
 Ruby-specific changes, between upstream releases, add a fourth segment (e.g. 2.2.2.1).
 
+To release, bump `Jsonata::VERSION` and run `bundle exec rake release[<remote>]` (the Bundler gem tasks), which
+tags `v<version>` (if the `jsonata-js tags` workflow has not already done so), pushes the branch and the tag to `<remote>`, and
+pushes the gem to rubygems.org.
+
 ## License
 
 The gem is available as open source under the terms of the [MIT License](LICENSE).
