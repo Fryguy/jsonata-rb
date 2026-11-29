@@ -1018,6 +1018,28 @@ module Jsonata
       focus.sort(lhs, comparator)
     end
 
+    # Collects the objects and arrays that make up a value, by following their own properties
+    # @param value [Object] the value
+    # @return [Hash] the objects and arrays (jsonata-js: WeakSet; Ruby specific: a compare_by_identity Hash)
+    def objects_within(value)
+      objects = {}.compare_by_identity
+      pending = [value]
+      until pending.empty?
+        item = pending.pop
+        next unless !item.equal?(NULL) && Utils.typeof(item) == 'object' && !Utils.function?(item) && !objects.key?(item)
+
+        objects[item] = true
+        # only follow the values of data properties, so that no getters are run
+        # (Ruby specific: only the values of Hashes and the items of Arrays are data properties)
+        if item.kind_of?(Hash)
+          item.each_value { |val| pending.push(val) }
+        elsif item.kind_of?(Array)
+          item.each { |val| pending.push(val) }
+        end
+      end
+      objects
+    end
+
     # create a transformer function
     # @param expr [Object] AST for operator
     # @return [Object] tranformer function
@@ -1038,6 +1060,17 @@ module Jsonata
         matches = evaluate(expr[:pattern], result, environment)
         unless matches.nil?
           matches = [matches] unless matches.kind_of?(Array)
+          # only the copy can be changed, so check every match before changing any of them.
+          copy = objects_within(result)
+          matches.each do |matched|
+            # (jsonata-js: a match that is the prototype of the result throws D1010; Ruby objects have no
+            # prototype that a transform could change)
+            # (jsonata-js: Object(matched) === matched, i.e. matched is a non-null object or a function)
+            matched_type = Utils.typeof(matched)
+            if !matched.equal?(NULL) && (matched_type == 'object' || matched_type == 'function') && !copy.key?(matched)
+              raise Jsonata::Error.new('D1014', :position => expr[:position])
+            end
+          end
           matches.each do |match|
             # evaluate the update value for each match
             update = evaluate(expr[:update], match, environment)
@@ -1435,10 +1468,12 @@ module Jsonata
       'T1007' => 'Attempted to partially apply a non-function. Did you mean ${{{token}}}?',
       'T1008' => 'Attempted to partially apply a non-function',
       'D1009' => 'Multiple key definitions evaluate to same key: {{value}}',
+      'D1010' => 'Attempted to access the Javascript object prototype', # Javascript specific
       'T1010' => 'The matcher function argument passed to function {{token}} does not return the correct object structure',
       'D1011' => 'Stack overflow. Check for non-terminating recursive function.  Consider rewriting as tail-recursive',
       'D1012' => 'Evaluation timeout after {{value}} milliseconds. Check for infinite loop',
       'D1013' => 'Object property names starting with _jsonata_ are reserved for internal use: {{value}}',
+      'D1014' => 'The location in a transform expression can only match objects in the copy that is being transformed',
       'T2001' => 'The left side of the {{token}} operator must evaluate to a number',
       'T2002' => 'The right side of the {{token}} operator must evaluate to a number',
       'T2003' => 'The left side of the range operator (..) must evaluate to an integer',
@@ -1585,6 +1620,7 @@ module Jsonata
     # @option options [Integer] :timeout evaluation timeout (milliseconds)
     # @option options [Integer] :stack max stack depth
     # @option options [Integer] :sequence max sequence length
+    # @option options [Boolean] :inherited allow looking up the properties that objects inherit from their prototypes
     def initialize(expr, options = nil)
       @options = options
       begin

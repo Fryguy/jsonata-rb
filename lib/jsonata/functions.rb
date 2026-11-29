@@ -9,6 +9,8 @@
 # The functions are defined as instance methods, and are invoked with a Jsonata::Focus object as the receiver,
 # which is the equivalent of the `this` object that jsonata-js invokes them with.
 
+require 'set'
+
 module Jsonata
   module Functions
     # Sum function
@@ -1224,6 +1226,12 @@ module Jsonata
       result
     end
 
+    # the names of properties that can't be looked up, even when the inherited option allows looking up
+    # properties that an object inherits from its prototype.  They give access to the prototype and constructor of the
+    # object (and so to the Function constructor), or to functions that can change them
+    BLOCKED_PROPERTIES = Set.new(%w[__proto__ constructor prototype
+                                    __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__]).freeze
+
     # Return value from an object for a given key
     # @param input [Object] Object/Array
     # @param key [String] Key in object
@@ -1243,7 +1251,12 @@ module Jsonata
             result.push(res)
           end
         end
-      elsif input.kind_of?(Hash) && input.key?(key)
+      elsif input.kind_of?(Hash) &&
+            (input.key?(key) ||
+             (options && options[:inherited] == true && !BLOCKED_PROPERTIES.include?(key)))
+        # an object's own properties can always be looked up, and the properties it inherits only if allowed
+        # (Ruby specific: a Hash has no prototype; the closest equivalent of an inherited property is the Hash's
+        # default value, but the input is converted by Utils.from_ruby, which drops it)
         result = input[key]
       end
       result

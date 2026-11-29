@@ -16,6 +16,9 @@ Naming/PredicateMethod:
   Enabled: false
 Style/CaseLikeIf:
   Enabled: false
+# e.g. the transform checks every match before changing any of them, so the loops must stay separate.
+Style/CombinableLoops:
+  Enabled: false
 Style/CommentAnnotation:
   Enabled: false
 Style/ConditionalAssignment:
