@@ -98,6 +98,7 @@ end
 | `:timeout`      | Evaluation timeout in milliseconds (error `D1012`)                                  |
 | `:stack`        | Maximum evaluation depth (error `D1011`)                                            |
 | `:sequence`     | Maximum sequence length (error `D2015`)                                             |
+| `:inherited`    | Allow looking up inherited properties (no effect: Ruby Hashes have no prototype)    |
 | `:regex_engine` | A callable `(source, flags)` returning an object that responds to `match(str, pos)` |
 
 ### Mapping between JSON and Ruby values

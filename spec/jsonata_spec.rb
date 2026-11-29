@@ -123,5 +123,32 @@ RSpec.describe Jsonata do
     it 'is raised for evaluation errors' do
       expect { Jsonata.evaluate('$error("oops")') }.to raise_error(Jsonata::Error, 'oops')
     end
+
+    it 'is raised when a transform matches a value provided by the host' do
+      settings = {'limit' => 10}
+      expect { Jsonata.evaluate('{} ~> | $settings | {"limit": 0} |', {}, {:settings => settings}) }
+        .to raise_error(Jsonata::Error) { |e| expect(e.code).to eq('D1014') }
+      expect(settings).to eq('limit' => 10)
+
+      fn = ->(x) { x }
+      expect { Jsonata.evaluate('{} ~> | $fn | {"x": 1} |', {}, {:fn => fn}) }
+        .to raise_error(Jsonata::Error) { |e| expect(e.code).to eq('D1014') }
+    end
+
+    it 'is raised when a transform matches a built-in function' do
+      expect { Jsonata.evaluate('{} ~> | $string | {"implementation": null} |') }
+        .to raise_error(Jsonata::Error) { |e|
+          expect(e.code).to eq('D1014')
+          expect(e.position).to eq(7)
+        }
+    end
+
+    it 'is raised when a transform with an overridden $clone matches the input through $$' do
+      input = {'a' => {'b' => 1}}
+      expect { Jsonata.evaluate('($clone := function($o) { $o }; $ ~> | [a, $$.a] | {"b": 2} |)', input) }
+        .not_to raise_error
+      expect { Jsonata.evaluate('$ ~> | $$.a | {"x": 1} |', input) }
+        .to raise_error(Jsonata::Error) { |e| expect(e.code).to eq('D1014') }
+    end
   end
 end
