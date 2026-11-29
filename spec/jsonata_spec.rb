@@ -31,6 +31,12 @@ RSpec.describe Jsonata do
     it 'treats a top-level nil input as undefined' do
       expect(described_class.evaluate('$type($)', nil)).to be_nil
     end
+
+    it 'skips Procs in the input when collecting descendants' do
+      data = {:obj => {:a => {:b => 'x'}, :fn => -> { 1 }}}
+      expect(described_class.evaluate('$count(obj.**)', data)).to eq(3)
+      expect(described_class.evaluate('[obj.**[$type($) = "function"]]', data)).to eq([])
+    end
   end
 
   describe 'output conversion' do
