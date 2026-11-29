@@ -6,7 +6,7 @@
 #
 #   bin/jsonata-js-sync check  # is there a new jsonata-js commit, or a master commit, that the sync PR lacks?
 #   bin/jsonata-js-sync sync   # port each new jsonata-js commit as its own commit, then push and open the PR
-#   bin/jsonata-js-sync tag    # tag the commits that sync a jsonata-js release tag
+#   bin/jsonata-js-sync tag    # tag the commits that sync a jsonata-js release tag, and open an issue for each
 #
 # `sync` rebases an open sync PR onto master (rebuilding it from master if that conflicts), then for each
 # jsonata-js master commit after the one recorded in the branch: checks the submodule out at that commit, follows
@@ -19,6 +19,9 @@
 # committed as an incomplete commit. The sync PR must be merged with "Rebase and merge", so that every
 # jsonata-js commit keeps a matching commit on master, which `tag` can tag (it finds commits by their submodule
 # commit, so the new SHAs do not matter).
+#
+# `tag` opens an issue for each tag it pushes, pinging the code owners, as nothing else is triggered by the tag
+# (tags pushed with the workflow's token do not trigger workflows) and the gem still has to be released by hand.
 #
 # Results are printed, and written as step outputs to $GITHUB_OUTPUT when it is set. In GitHub Actions, the output
 # for each jsonata-js commit synced is a collapsible log group, ending with its stats (the jsonata-js and port diff
@@ -434,6 +437,7 @@ module JsonataJsSync
       else
         run('git', 'tag', '--annotate', name, '--message', name, commit)
         run('git', 'push', remote_url, "refs/tags/#{name}") unless dry_run
+        report_tag(name, commit, upstream, dry_run)
         tagged << "#{name} (#{short(commit)})"
       end
     end
@@ -444,6 +448,47 @@ module JsonataJsSync
     puts summary
     File.write(ENV['GITHUB_STEP_SUMMARY'], "#{summary}\n", :mode => 'a') if ENV['GITHUB_STEP_SUMMARY']
     output(:tags, tagged.map { |t| t.split.first }.join(' '))
+  end
+
+  # Opens an issue about a new tag, pinging the code owners, so that it is noticed and the gem can be released
+  def report_tag(name, commit, upstream, dry_run)
+    title = "Tagged #{name}, syncing jsonata-js #{name}"
+    body = <<~MARKDOWN
+      #{codeowners.join(' ')}
+
+      jsonata-js released [#{name}](https://github.com/#{REPO}/releases/tag/#{name}), so the commit that syncs it was tagged:
+
+      | | |
+      |---|---|
+      | Tag | [`#{name}`](#{repo_url}/tree/#{name}) |
+      | Commit | #{commit} |
+      | jsonata-js commit | #{REPO}@#{upstream} |
+      | Gem version | `#{version_at(commit)}` |
+      | Changes since the previous tag | #{compare_link(name, commit)} |
+
+      The tag does not release the gem. Release it, and then close this issue.
+
+      Created by the [jsonata-js tags workflow run](#{run_url}).
+
+      #{GENERATED_WITH}
+    MARKDOWN
+
+    if dry_run
+      puts "--- Issue: #{title}", body
+    else
+      run('gh', 'issue', 'create', '--title', title, '--body-file', '-', :stdin => body)
+    end
+  end
+
+  # A link comparing a new tag with the newest tag of this repo before its commit, if there is one
+  def compare_link(name, commit)
+    previous = `git describe --tags --abbrev=0 #{commit}^ 2>/dev/null`.strip
+    previous.empty? ? 'none (first tag)' : "[#{previous}...#{name}](#{repo_url}/compare/#{previous}...#{name})"
+  end
+
+  def repo_url
+    server, repo = ENV.values_at('GITHUB_SERVER_URL', 'GITHUB_REPOSITORY')
+    repo ? "#{server}/#{repo}" : capture('gh', 'repo', 'view', '--json', 'url', '--jq', '.url').strip
   end
 
   # Maps each jsonata-js commit recorded in this repo's history to the newest commit recording it

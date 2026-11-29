@@ -177,7 +177,8 @@ the PR is fixed and marked ready for review. Merge the PR with "Rebase and merge
 
 The `jsonata-js tags` workflow (`.github/workflows/jsonata-js-tags.yaml`) then gives the commit that syncs a
 jsonata-js release tag the same tag (if its version matches), including tags that jsonata-js adds to older
-commits later. It does not release the gem.
+commits later. It does not release the gem; instead, it opens an issue for each new tag that pings the code owners,
+as a reminder to release it.
 
 The steps of both are in `bin/jsonata-js-sync`. With `DRY_RUN=1`, `bin/jsonata-js-sync sync` commits to a local
 `jsonata-js-sync` branch and prints the PR description, and `bin/jsonata-js-sync tag` tags locally, without
