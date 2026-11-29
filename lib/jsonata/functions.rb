@@ -1345,6 +1345,10 @@ module Jsonata
       result = create_sequence
 
       Utils.keys(obj).each do |key|
+        # only read an own property: a callback for an earlier key may have deleted this key, so that
+        # obj[key] would otherwise resolve to an inherited property
+        next unless obj.key?(key)
+
         func_args = hof_func_args(func, obj[key], key, obj)
         # invoke func
         val = call_function(func, func_args)
@@ -1502,6 +1506,10 @@ module Jsonata
       result = {}
 
       Utils.keys(arg).each do |item|
+        # only read an own property: a callback for an earlier key may have deleted this key, so that
+        # arg[item] would otherwise resolve to an inherited property
+        next unless arg.key?(item)
+
         entry = arg[item]
         func_args = hof_func_args(func, entry, item, arg)
         # invoke func

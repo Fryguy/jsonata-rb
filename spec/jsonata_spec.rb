@@ -108,6 +108,16 @@ RSpec.describe Jsonata do
         expr.register_function('greet', '<s:s>') { |name| "Hello, #{name}" }
         expect(expr.evaluate).to eq('Hello, World')
       end
+
+      it 'lets $each and $sift skip a key that a function deletes from the input' do
+        expr = described_class.new('[$each($, function($v, $k){ $k = "first" ? ($drop($); $v) : $v })]')
+        expr.register_function('drop', ->(obj) { obj.delete('secret') && true }, '<o:b>')
+        expect(expr.evaluate({'first' => 1, 'secret' => 'own'})).to eq([1])
+
+        expr = described_class.new('$sift($, function($v, $k){ $k = "first" ? $drop($) : true })')
+        expr.register_function('drop', ->(obj) { obj.delete('secret') && true }, '<o:b>')
+        expect(expr.evaluate({'first' => 1, 'secret' => 'own'})).to eq({'first' => 1})
+      end
     end
 
     describe '#ast' do
