@@ -20,9 +20,11 @@
 # jsonata-js commit keeps a matching commit on master, which `tag` can tag (it finds commits by their submodule
 # commit, so the new SHAs do not matter).
 #
-# Results are printed, and written as step outputs to $GITHUB_OUTPUT when it is set. `sync` reads BASE (the PR
-# base branch) and ANTHROPIC_API_KEY from the environment. DRY_RUN=1 makes `sync` and `tag` work
-# locally (committing to the local jsonata-js-sync branch, or tagging locally) without pushing.
+# Results are printed, and written as step outputs to $GITHUB_OUTPUT when it is set. In GitHub Actions, the output
+# for each jsonata-js commit synced is a collapsible log group, ending with its stats (the jsonata-js and port diff
+# stats, and what Claude cost). `sync` reads BASE (the PR base branch) and ANTHROPIC_API_KEY from the environment.
+# DRY_RUN=1 makes `sync` and `tag` work locally (committing to the local jsonata-js-sync branch, or tagging
+# locally) without pushing.
 #
 # This only uses the Ruby standard library, so `check` runs before the workflow sets up Ruby and the bundle.
 
@@ -178,7 +180,7 @@ module JsonataJsSync
     previous = recorded_commit
     run('git', '-C', DIR, 'checkout', '--quiet', commit)
     subject = capture('git', '-C', DIR, 'log', '-1', '--format=%s', commit).strip
-    puts "=== #{short(commit)} #{subject}"
+    group = start_group("#{short(commit)} #{subject}")
 
     notes = []
     version = upstream_version(commit)
@@ -190,6 +192,7 @@ module JsonataJsSync
     port = port?(previous)
     ok = true
     api_error = nil
+    result = {}
     if port
       before = staged_tree
       result = port_commit(previous, commit, subject)
@@ -197,6 +200,7 @@ module JsonataJsSync
       if api_error && staged_tree == before
         puts "Claude failed to run, without changes: #{api_error}; not committing #{short(commit)}"
         discard_changes
+        print_stats(previous, commit, result[:stats], :ported => false)
         return {:commit => commit, :committed => false, :api_error => api_error}
       end
 
@@ -218,7 +222,42 @@ module JsonataJsSync
 
     run('git', 'add', '-A')
     run('git', 'commit', '--quiet', '--file', '-', :stdin => commit_message(commit, subject, notes, port, ok))
+    print_stats(previous, commit, result[:stats], :ported => true)
     ok ? nil : {:commit => commit, :committed => true, :api_error => api_error}
+  ensure
+    end_group if group
+  end
+
+  # Starts a collapsible group in the GitHub Actions log, or else prints a heading. Returns whether a group was
+  # started, to pass to end_group.
+  def start_group(title)
+    if github_actions?
+      puts "::group::#{title}"
+      true
+    else
+      puts "=== #{title}"
+      false
+    end
+  end
+
+  def end_group
+    puts '::endgroup::'
+  end
+
+  def github_actions?
+    ENV['GITHUB_ACTIONS'] == 'true'
+  end
+
+  # Prints the diff stats of the jsonata-js commit and of its port (the commit just made, without the submodule
+  # bump; only if it was committed), and the Claude stats (cost, turns and tokens), if Claude ran
+  def print_stats(previous, commit, claude_stats, ported:)
+    puts "--- Stats for #{short(commit)}", 'jsonata-js:'
+    puts capture('git', '-C', DIR, 'diff', '--stat', previous, commit)
+    if ported
+      port_stat = capture('git', 'diff', '--stat', 'HEAD~', 'HEAD', '--', '.', ":(exclude)#{DIR}")
+      puts 'Port:', (port_stat.empty? ? ' (no changes)' : port_stat)
+    end
+    puts "Claude: #{claude_stats}" if claude_stats
   end
 
   # The tree of the working directory (staging all changes), to tell whether a step changed anything
@@ -279,14 +318,24 @@ module JsonataJsSync
     end
 
     puts(result['result'], %w[subtype terminal_reason num_turns].map { |k| "#{k}: #{result[k]}" }.join(', '))
+    stats = claude_stats(result)
     ok = status.success? && !result['is_error']
     # Also match the messages of API errors, in case a Claude Code version reports them differently (e.g. "Credit
     # balance is too low", "Invalid API key", "API Error: ...")
     api_error = result['terminal_reason'] == 'api_error' || (!ok && result['result'].to_s.match?(API_ERROR_MESSAGE))
-    return {:ok => ok} unless api_error
+    return {:ok => ok, :stats => stats} unless api_error
 
     detail = [result['api_error_status'], result['api_error_type'] || result['api_error']].compact.join(' ')
-    {:ok => false, :api_error => [result['result'], ("(#{detail})" unless detail.empty?)].compact.join(' ')}
+    {:ok => false, :stats => stats, :api_error => [result['result'], ("(#{detail})" unless detail.empty?)].compact.join(' ')}
+  end
+
+  # What the Claude run cost (as computed by Claude Code), its turns, and its tokens (summed over the turns)
+  def claude_stats(result)
+    usage = result['usage'] || {}
+    tokens = %w[input cache_creation_input cache_read_input output].map do |kind|
+      "#{kind.tr('_', ' ')} #{usage["#{kind}_tokens"].to_i}"
+    end
+    "$#{'%.2f' % result['total_cost_usd'].to_f}, #{result['num_turns'].to_i} turns, tokens: #{tokens.join(', ')}"
   end
 
   def run_checks
@@ -528,6 +577,9 @@ module JsonataJsSync
     abort("#{cmd.first} #{cmd[1]} failed") unless ok
   end
 end
+
+# Write output immediately, so that it stays in order with the output of the commands run (e.g. within log groups)
+$stdout.sync = true
 
 command = ARGV.first
 abort "usage: #{$PROGRAM_NAME} check|sync|tag" unless %w[check sync tag].include?(command)
