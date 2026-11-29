@@ -1050,7 +1050,8 @@ module Jsonata
         next nil if obj.nil?
 
         # this function returns a copy of obj with changes specified by the pattern/operation
-        clone_function = environment.lookup('clone')
+        # Look up $clone from the top-level execution environment.
+        clone_function = environment.base.lookup('clone')
         unless Utils.function?(clone_function)
           # throw type error
           raise Jsonata::Error.new('T2013', :position => expr[:position])
