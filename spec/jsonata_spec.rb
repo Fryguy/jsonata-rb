@@ -180,5 +180,23 @@ RSpec.describe Jsonata do
         .to raise_error(Jsonata::Error) { |e| expect(e.code).to eq('T2013') }
       expect(Jsonata.evaluate('($clone := 5; {} ~> | $ | {"x": 1} |)', {})).to eq('x' => 1)
     end
+
+    it 'is raised when the update of a transform is a function' do
+      expect { Jsonata.evaluate('($f := function(){1}; {} ~> | $ | $f, "_jsonata_lambda" |)', {}) }
+        .to raise_error(Jsonata::Error) { |e|
+          expect(e.code).to eq('T2011')
+          expect(e.value).to be_nil
+        }
+      expect { Jsonata.evaluate('{} ~> | $ | $lookup, "_jsonata_function" |', {}) }
+        .to raise_error(Jsonata::Error) { |e| expect(e.code).to eq('T2011') }
+      fn = ->(x) { x }
+      expect { Jsonata.evaluate('{} ~> | $ | $fn |', {}, {:fn => fn}) }
+        .to raise_error(Jsonata::Error) { |e| expect(e.code).to eq('T2011') }
+    end
+
+    it 'sets a __proto__ key of a transform update as an own entry' do
+      expect(Jsonata.evaluate('{} ~> | $ | {"__proto__": {"injected": true}} |', {}))
+        .to eq('__proto__' => {'injected' => true})
+    end
   end
 end

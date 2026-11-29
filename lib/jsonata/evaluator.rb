@@ -1078,12 +1078,16 @@ module Jsonata
             update = evaluate(expr[:update], match, environment)
             # update must be an object
             unless update.nil?
-              unless update.kind_of?(Hash)
-                # throw type error
-                raise Jsonata::Error.new('T2011', :position => expr[:update][:position], :value => update)
+              if !update.kind_of?(Hash) || Utils.function?(update)
+                raise Jsonata::Error.new('T2011',
+                                         :position => expr[:update][:position],
+                                         :value    => Utils.function?(update) ? nil : update)
               end
 
-              # merge the update
+              # merge the update.  A property named __proto__ is set with defineProperty so that it
+              # becomes an own data property rather than invoking the prototype setter (which would change
+              # what the matched object inherits from); all other keys use plain assignment (fast path)
+              # (Ruby specific: a Hash has no prototype setter, so plain assignment always sets an own entry)
               if match.kind_of?(Hash)
                 Utils.keys(update).each do |prop|
                   match[prop] = update[prop]

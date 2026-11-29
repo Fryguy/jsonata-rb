@@ -1253,7 +1253,7 @@ module Jsonata
         end
       elsif input.kind_of?(Hash) &&
             (input.key?(key) ||
-             (options && options[:inherited] == true && !BLOCKED_PROPERTIES.include?(key)))
+             (key.kind_of?(String) && options && options[:inherited] == true && !BLOCKED_PROPERTIES.include?(key)))
         # an object's own properties can always be looked up, and the properties it inherits only if allowed
         # (Ruby specific: a Hash has no prototype; the closest equivalent of an inherited property is the Hash's
         # default value, but the input is converted by Utils.from_ruby, which drops it)
