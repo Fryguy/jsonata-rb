@@ -11,6 +11,8 @@
 #
 # JavaScript Date objects are represented by UTC Ruby Time objects.
 
+require 'set'
+
 module Jsonata
   module DateTime
     FEW = %w[Zero One Two Three Four Five Six Seven Eight Nine Ten
@@ -25,6 +27,11 @@ module Jsonata
     # @param ordinal [Boolean] ordinal or cardinal form
     # @return [String] representation in words
     def number_to_words(value, ordinal)
+      if value.kind_of?(Float) && value.nan?
+        # a component of a date that is out of range - formatted as an empty string, as in roman numerals and letters
+        return ''
+      end
+
       lookup = nil
       lookup = lambda do |num, prev, ord|
         words = +''
@@ -87,6 +94,15 @@ module Jsonata
         word_values["#{lword}th"] = val
       end
     end.freeze
+    # the words that can make up a number when parsing, in upper case and grouped by their first letter.
+    # The order of the words in each group matters - it's the order that they are tried in (see the words cursor in matchParts)
+    WORDS_BY_INITIAL = {}.tap do |words_by_initial|
+      (Utils.keys(WORD_VALUES) + ['and']).each do |word|
+        upper = word.upcase
+        initial = upper[0]
+        words_by_initial[initial] = (words_by_initial[initial] || []) + [upper]
+      end
+    end.freeze
 
     # Converts a number in english words to numeric value
     # @param text [String] the number in words
@@ -126,16 +142,27 @@ module Jsonata
       [1, 'i']
     ].freeze
 
+    # the largest number that is formatted in roman numerals - ten thousand Ms.  Section 4.6.1 allows an upper bound, and
+    # larger numbers are formatted using the format token 1
+    MAX_ROMAN = 1e7
+
     ROMAN_VALUES = {'M' => 1000, 'D' => 500, 'C' => 100, 'L' => 50, 'X' => 10, 'V' => 5, 'I' => 1}.freeze
 
     # converts a number to roman numerals
     # @param value [Numeric] the number
     # @return [String] the number in roman numerals
     def decimal_to_roman(value)
+      roman = +''
       ROMAN_NUMERALS.each do |numeral|
-        return numeral[1] + decimal_to_roman(value - numeral[0]) if value >= numeral[0]
+        # (jsonata-js: Math.floor(value / numeral[0]), which is NaN, and so not > 0, when value is NaN)
+        quotient = value.fdiv(numeral[0])
+        count = quotient.nan? ? 0 : quotient.floor
+        if count.positive?
+          roman << (numeral[1] * count)
+          value -= count * numeral[0]
+        end
       end
-      ''
+      roman
     end
 
     # converts roman numerals to a number
@@ -224,8 +251,13 @@ module Jsonata
       when FORMATS[:LETTERS]
         formatted_integer = decimal_to_letters(value, format[:case] == TCASE[:UPPER] ? 'A' : 'a')
       when FORMATS[:ROMAN]
-        formatted_integer = decimal_to_roman(value)
-        formatted_integer = formatted_integer.upcase if format[:case] == TCASE[:UPPER]
+        if value > MAX_ROMAN
+          # there's no numeral larger than M, so a large number would be a long run of them
+          formatted_integer = Utils.decimal_digits_to_string(Utils.decimal_digits(value), 0)
+        else
+          formatted_integer = decimal_to_roman(value)
+          formatted_integer = formatted_integer.upcase if format[:case] == TCASE[:UPPER]
+        end
       when FORMATS[:WORDS]
         formatted_integer = number_to_words(value, format[:ordinal])
         if format[:case] == TCASE[:UPPER]
@@ -384,8 +416,9 @@ module Jsonata
             # find the greatest common divisor of all the positions
             factor = indexes.reduce { |a, b| a.gcd(b) }
             # is every position separated by this divisor? If so, it's regular
+            positions = Set.new(indexes)
             (1..indexes.length).each do |index|
-              return 0 unless indexes.include?(index * factor)
+              return 0 unless positions.include?(index * factor)
             end
             factor
           end
@@ -419,35 +452,76 @@ module Jsonata
       'C' => 'n', 'E' => 'n'
     }.freeze
 
+    # the largest width modifier allowed in a date/time picture string.  The width of a component is padded to the minimum
+    # width, so a large width modifier in a short picture string would produce a long string from a small expression
+    MAX_WIDTH_MODIFIER = 100
+
+    # matching a timestamp takes time and memory proportional to the number of positions in it (its length plus one)
+    # times the number of parts in the picture string.  Limit that to one million (1e6), which is far more than any
+    # real timestamp needs
+    MAX_MATCH_SIZE = 1e6
+
+    # The format of fractional seconds (Section 9.8.4.5), and the least and most digits that they are formatted with
+    # @param marker_spec [Object] the analysed marker
+    # @return [Hash] the format
+    def fractional_seconds_format(marker_spec)
+      picture = Utils.string_to_array(marker_spec[:presentation1])
+      # Append an empty modifier so semicolons in the primary token remain grouping signs.
+      format = analyse_integer_picture("#{marker_spec[:presentation1]};")
+      min_digits = format[:mandatory_digits]
+      max_digits = min_digits + format[:optional_digits]
+      if marker_spec[:width]
+        min_digits = [min_digits, marker_spec[:width][:min]].max unless marker_spec[:width][:min].nil?
+        max_digits = [max_digits, min_digits].max
+        max_digits = [max_digits, marker_spec[:width][:max]].max unless marker_spec[:width][:max].nil?
+      elsif picture.length == 1
+        max_digits = 3 # a single digit allows the full millisecond precision
+      end
+      {:picture => picture, :format => format, :min_digits => min_digits, :max_digits => max_digits}
+    end
+
     # Section 9.8.4.1 the format specifier is an array of string literals and variable markers
     # analyse the date-time picture string
     # @param picture [String] picture string
-    # @return [Hash] the analysed string
-    def analyse_date_time_picture(picture)
+    # @param max_length [Integer, nil] when parsing, the length of the timestamp
+    # @return [Hash, nil] the analysed string, or nil if the timestamp is too short to match
+    #   the picture string, or too long to match it in reasonable time
+    def analyse_date_time_picture(picture, max_length = nil)
       spec = []
       format = {
         :type  => 'datetime',
         :parts => spec
       }
+      # a timestamp needs all the characters of each literal, and at least one character for each marker
+      min_length = 0
+      cannot_match = lambda do
+        !max_length.nil? && (min_length > max_length || spec.length * (max_length + 1) > MAX_MATCH_SIZE)
+      end
+      # (Ruby specific) positions in the picture string are byte offsets, as indexing a non-ASCII Ruby string by
+      # character takes time proportional to the index. '[' and ']' are ASCII, so can't be part of another character
+      bytes = picture.b
       add_literal = lambda do |start, end_pos|
         if end_pos > start
-          literal = picture[start...end_pos]
+          literal = picture.byteslice(start, end_pos - start)
           # replace any doubled ]] with single ]
           # what if there are instances of single ']' ? - the spec doesn't say
           literal = literal.gsub(']]', ']')
           spec.push({:type => 'literal', :value => literal})
+          min_length += literal.length
         end
       end
 
       start = 0
       pos = 0
-      while pos < picture.length
-        if picture[pos] == '['
+      # the whole picture string is analysed, so that it's an error if it's invalid, however long the timestamp is
+      while pos < bytes.bytesize
+        if bytes.getbyte(pos) == 0x5B # [
           # check it's not a doubled [[
-          if picture[pos + 1] == '['
+          if bytes.getbyte(pos + 1) == 0x5B
             # literal [
             add_literal.call(start, pos)
             spec.push({:type => 'literal', :value => '['})
+            min_length += 1
             pos += 2
             start = pos
             next
@@ -457,14 +531,14 @@ module Jsonata
           add_literal.call(start, pos)
           start = pos
           # search forward to closing ]
-          pos = picture.index(']', start)
+          pos = bytes.index(']', start)
           # TODO handle error case if pos === -1
           if pos.nil?
             # error - no closing bracket
             raise Jsonata::Error.new('D3135')
           end
 
-          marker = picture[(start + 1)...pos]
+          marker = picture.byteslice(start + 1, pos - start - 1)
           # whitespace within a variable marker is ignored (i.e. remove it)
           marker = marker.gsub(/\s+/, '')
           defn = {
@@ -486,7 +560,10 @@ module Jsonata
                 nil
               else
                 # TODO validate wm is an unsigned int
-                Utils.parse_int(wm)
+                width = Utils.parse_int(wm)
+                raise Jsonata::Error.new('D3142', :value => wm) if !width.nil? && width > MAX_WIDTH_MODIFIER
+
+                width
               end
             end
             if dash.nil?
@@ -553,9 +630,12 @@ module Jsonata
                 defn[:n] = w if w >= 2
               end
             end
-            # if the previous part is also an integer with no intervening markup, then its width for parsing must be precisely defined
+            # if the previous part is also an integer with no intervening markup, then its width for parsing must be
+            # precisely defined - unless this part can't start with a digit, so there's no doubt where the previous one ends.
+            # Fractional seconds are always parsed as digits, whatever their presentation
             previous_part = spec[-1]
-            if previous_part && previous_part[:integer_format]
+            if previous_part && previous_part[:integer_format] &&
+               (defn[:integer_format][:primary] == FORMATS[:DECIMAL] || defn[:component] == 'f')
               previous_part[:integer_format][:parse_width] = previous_part[:integer_format][:mandatory_digits]
             end
           end
@@ -563,12 +643,14 @@ module Jsonata
             defn[:integer_format] = analyse_integer_picture(defn[:presentation1])
           end
           spec.push(defn)
+          min_length += 1
           start = pos + 1
         end
-        pos += 1
+        # (jsonata-js: pos++) skip to the next '[', which is the same as stepping over the other characters one by one
+        pos = bytes.index('[', pos + 1) || bytes.bytesize
       end
       add_literal.call(start, pos)
-      format
+      cannot_match.call ? nil : format
     end
 
     DAYS = ['', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].freeze
@@ -776,7 +858,7 @@ module Jsonata
       unless timezone.nil?
         # parse the hour and minute offsets
         # assume for now the format supplied is +hhmm
-        offset = Utils.parse_int(timezone) || 0
+        offset = Utils.parse_int(timezone) || Float::NAN # (jsonata-js: parseInt returns NaN)
         offset_minutes = offset.remainder(100)
         offset_hours = (offset - offset_minutes) / 100
       end
@@ -791,12 +873,18 @@ module Jsonata
             component_value = marker_spec[:n].nil? ? Float::NAN : component_value % (10**marker_spec[:n])
           end
           if marker_spec[:names]
+            # (Ruby specific) a NaN index raises in Ruby, whereas it is undefined in JS
+            nan = component_value.kind_of?(Float) && component_value.nan?
             if marker_spec[:component] == 'M' || marker_spec[:component] == 'x'
-              component_value = MONTHS[component_value - 1]
+              component_value = nan ? nil : MONTHS[component_value - 1]
             elsif marker_spec[:component] == 'F'
-              component_value = DAYS[component_value]
+              component_value = nan ? nil : DAYS[component_value]
             else
               raise Jsonata::Error.new('D3133', :value => marker_spec[:component])
+            end
+            if component_value.nil?
+              # the date is out of range - formatted as an empty string, as in roman numerals and letters
+              component_value = ''
             end
             if marker_spec[:names] == TCASE[:UPPER]
               component_value = component_value.upcase
@@ -812,27 +900,22 @@ module Jsonata
           end
         elsif marker_spec[:component] == 'f'
           # Section 9.8.4.5 Formatting Fractional Seconds
+          raise Jsonata::Error.new('D3133', :value => marker_spec[:component]) if marker_spec[:names]
+
           if marker_spec[:integer_format][:primary] != FORMATS[:DECIMAL] ||
              (component_value.kind_of?(Float) && component_value.nan?)
             component_value = _format_integer(component_value, marker_spec[:integer_format])
           else
-            picture = Utils.string_to_array(marker_spec[:presentation1])
-            # Append an empty modifier so semicolons in the primary token remain grouping signs.
-            format = analyse_integer_picture("#{marker_spec[:presentation1]};")
-            min_digits = format[:mandatory_digits]
-            max_digits = min_digits + format[:optional_digits]
-            if marker_spec[:width]
-              min_digits = [min_digits, marker_spec[:width][:min]].max unless marker_spec[:width][:min].nil?
-              max_digits = [max_digits, min_digits].max
-              max_digits = [max_digits, marker_spec[:width][:max]].max unless marker_spec[:width][:max].nil?
-            elsif picture.length == 1
-              max_digits = 3 # a single digit allows the full millisecond precision
-            end
+            fractional_format = fractional_seconds_format(marker_spec)
+            picture = fractional_format[:picture]
+            format = fractional_format[:format]
+            min_digits = fractional_format[:min_digits]
+            max_digits = fractional_format[:max_digits]
 
             fraction = "00#{component_value}"[-3..].sub(/0+\z/, '')
             fraction += '0' * (min_digits - fraction.length) if fraction.length < min_digits
             # Pad and truncate on the right, without rounding into the next second.
-            digits = fraction[0, max_digits].each_char.map do |digit|
+            digits = Utils.string_to_array(fraction[0, max_digits]).map do |digit|
               (format[:zero_code] + digit.to_i).chr(Encoding::UTF_8)
             end
             # Count grouping positions from the left. The output cannot exceed the
@@ -898,40 +981,94 @@ module Jsonata
       result
     end
 
-    # Generate a regex to parse integers or timestamps
+    # Convert the digits of a number from a decimal digit family to ASCII digits.  Any other characters are left as they
+    # are, so that parseInt reads (or stops at) them as it would anyway
+    # @param digits [String] the number
+    # @param zero_code [Integer] the code point of the zero digit of the family
+    # @return [String] the number in ASCII digits
+    def to_ascii_digits(digits, zero_code)
+      # (jsonata-js: converts in chunks, since String.fromCodePoint can't take an unlimited number of arguments)
+      digits.each_codepoint.map do |code|
+        code.between?(zero_code, zero_code + 9) ? code - zero_code + 0x30 : code
+      end.pack('U*')
+    end
+
+    # Remove the grouping separators of an integer picture string from a number, in one pass over the number
+    # @param digits [String] the number
+    # @param format_spec [Object] the analysed integer picture string
+    # @return [String] the number without its grouping separators
+    def remove_grouping_separators(digits, format_spec)
+      separators = format_spec[:regular] ? [format_spec[:grouping_separators]] : format_spec[:grouping_separators]
+      return digits if separators.empty?
+
+      characters = Set.new(separators.map { |separator| separator[:character] })
+      # (jsonata-js: steps through the code points, copying the text between the separators)
+      digits.each_char.reject { |char| characters.include?(char) }.join
+    end
+
+    # sets of characters for matching parts of a timestamp - in upper case, since timestamps are matched case-insensitively
+    DIGIT_CHARS = '0123456789'
+    LETTER_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    ROMAN_CHARS = 'MDCLXVI'
+    WORD_SEPARATORS = '-, '
+    ORDINAL_SUFFIXES = %w[TH ST ND RD].freeze
+
+    # Generate a matcher to parse integers or timestamps
     # @param format_spec [Object] object representing the format
-    # @return [Object] regex
-    def generate_regex(format_spec)
+    # @return [Object] matcher
+    def generate_matcher(format_spec)
       matcher = {}
       if format_spec[:type] == 'datetime'
         matcher[:type] = 'datetime'
+        # each part matches one of:
+        #   literal - the given text
+        #   words - a number in words
+        #   chars - a run of these characters, either the longest that lets the rest of the timestamp match,
+        #           or a fixed number of them (width), and optionally followed by an ordinal suffix (ordinal).
+        #           A timezone has a prefix before the run, and the run can be split by a separator (hours and minutes)
         matcher[:parts] = format_spec[:parts].map do |part|
           res = {}
           if part[:type] == 'literal'
-            res[:regex] = part[:value].gsub(/[.*+?^${}()|\[\]\\]/) { |m| "\\#{m}" }
+            res[:literal] = canonicalize(part[:value])
           elsif part[:component] == 'Z' || part[:component] == 'z'
             # timezone
             separator = nil
             separator = part[:integer_format][:grouping_separators] unless part[:integer_format][:grouping_separators].kind_of?(Array)
-            res[:regex] = +''
-            res[:regex] << 'GMT' if part[:component] == 'z'
-            res[:regex] << '[-+][0-9]+'
+            # the possible characters at each position of the prefix
+            res[:prefix] = part[:component] == 'z' ? ['G', 'M', 'T', '-+'] : ['-+']
+            res[:chars] = DIGIT_CHARS
             if separator
-              res[:regex] << "#{separator[:character]}[0-9]+"
+              res[:separator] = canonicalize(separator[:character])
             elsif part[:integer_format][:mandatory_digits] <= 2
-              res[:regex] << '(?::[0-9]{2})?'
+              # [Z0] and [Z01] format any minutes as two digits after a colon
+              res[:minutes] = true
+            end
+            # if directly followed by another number in digits, then the number of digits (after any separator) is fixed,
+            # if the timezone is always formatted with that many: the minutes after a separator, and the hours in [Z01]
+            # or the hours and minutes in [Z0001].  Otherwise, it's matched like any other number of digits
+            if Utils.truthy?(part[:integer_format][:parse_width])
+              if separator
+                res[:width] = separator[:position]
+              elsif part[:integer_format][:mandatory_digits] == 2 || part[:integer_format][:mandatory_digits] == 4
+                res[:width] = part[:integer_format][:mandatory_digits]
+              end
             end
             res[:parse] = lambda do |value|
               value = value[3..] if part[:component] == 'z' # remove the leading GMT
-              # The sign applies to both components, including offsets such as -00:30.
+              # the sign applies to both the hours and the minutes, including offsets such as -00:30
               sign = value[0] == '-' ? -1 : 1
               value = value[1..]
               offset_hours = 0
               offset_minutes = 0
-              separator_pos = value.index(separator ? separator[:character] : ':')
-              if separator_pos
-                offset_hours = Utils.parse_int(value[0, separator_pos])
-                offset_minutes = Utils.parse_int(value[(separator_pos + 1)..])
+              if separator
+                # the separator could be the same as the sign, and it is matched case-insensitively
+                position = canonicalize(value).index(canonicalize(separator[:character]))
+                offset_hours = Utils.parse_int(value[0, position])
+                offset_minutes = Utils.parse_int(value[(position + separator[:character].length)..])
+              elsif value.include?(':')
+                # the minutes after a colon, from [Z0] or [Z01]
+                offset_hours = Utils.parse_int(value[0, value.index(':')])
+                offset_minutes = Utils.parse_int(value[(value.index(':') + 1)..])
               else
                 # depends on number of digits
                 numdigits = value.length
@@ -946,15 +1083,23 @@ module Jsonata
               sign * ((offset_hours * 60) + offset_minutes)
             end
           elsif part[:component] == 'f'
-            res[:regex] = '[0-9]+'
+            res[:chars] = DIGIT_CHARS
+            # if directly followed by another number in digits, then the number of digits is fixed, if the fractional
+            # seconds are always formatted with the same number of digits.  Otherwise, they're matched like any other
+            # number of digits
+            if part[:integer_format] && Utils.truthy?(part[:integer_format][:parse_width]) &&
+               part[:integer_format][:primary] == FORMATS[:DECIMAL]
+              format = fractional_seconds_format(part)
+              res[:width] = format[:min_digits] if format[:min_digits] == format[:max_digits]
+            end
             res[:parse] = lambda do |value|
               Float("0.#{value[0, 3]}") * 1000
             end
           elsif part[:integer_format]
-            res = generate_regex(part[:integer_format])
+            res = generate_matcher(part[:integer_format])
           else
             # must be a month or day name
-            res[:regex] = '[a-zA-Z]+'
+            res[:chars] = LETTER_CHARS
             lookup = {}
             if part[:component] == 'M' || part[:component] == 'x'
               # months
@@ -977,7 +1122,8 @@ module Jsonata
                 end
               end
             elsif part[:component] == 'P'
-              lookup = {'am' => 0, 'AM' => 0, 'pm' => 1, 'PM' => 1}
+              lookup['am'] = lookup['AM'] = 0
+              lookup['pm'] = lookup['PM'] = 1
             else
               # unsupported 'name' option for this component
               raise Jsonata::Error.new('D3133', :value => part[:component])
@@ -993,31 +1139,24 @@ module Jsonata
 
         case format_spec[:primary]
         when FORMATS[:LETTERS]
-          matcher[:regex] = is_upper ? '[A-Z]+' : '[a-z]+'
+          matcher[:chars] = LETTER_CHARS
           matcher[:parse] = lambda do |value|
             letters_to_decimal(value, is_upper ? 'A' : 'a')
           end
         when FORMATS[:ROMAN]
-          matcher[:regex] = is_upper ? '[MDCLXVI]+' : '[mdclxvi]+'
+          matcher[:chars] = ROMAN_CHARS
           matcher[:parse] = lambda do |value|
             roman_to_decimal(is_upper ? value : value.upcase)
           end
         when FORMATS[:WORDS]
-          matcher[:regex] = "(?:#{(WORD_VALUES.keys + ['and', '[\\-, ]']).join('|')})+"
+          matcher[:words] = true
           matcher[:parse] = lambda do |value|
             words_to_number(value.downcase)
           end
         when FORMATS[:DECIMAL]
-          matcher[:regex] = +'[0-9]'
-          matcher[:regex] << if format_spec[:parse_width]
-                               "{#{format_spec[:parse_width]}}"
-                             else
-                               '+'
-                             end
-          if format_spec[:ordinal]
-            # ordinals
-            matcher[:regex] << '(?:th|st|nd|rd)'
-          end
+          matcher[:chars] = DIGIT_CHARS
+          matcher[:width] = format_spec[:parse_width]
+          matcher[:ordinal] = format_spec[:ordinal]
           matcher[:parse] = lambda do |value|
             digits = value
             if format_spec[:ordinal]
@@ -1025,17 +1164,8 @@ module Jsonata
               digits = value[0...-2]
             end
             # strip out the separators
-            if format_spec[:regular]
-              digits = digits.split(',', -1).join
-            else
-              format_spec[:grouping_separators].each do |sep|
-                digits = digits.split(sep[:character], -1).join
-              end
-            end
-            if format_spec[:zero_code] != 0x30
-              # apply offset
-              digits = digits.each_char.map { |char| (char.ord - format_spec[:zero_code] + 0x30).chr(Encoding::UTF_8) }.join
-            end
+            digits = remove_grouping_separators(digits, format_spec)
+            digits = to_ascii_digits(digits, format_spec[:zero_code]) if format_spec[:zero_code] != 0x30
             Utils.parse_int(digits)
           end
         when FORMATS[:SEQUENCE]
@@ -1046,6 +1176,268 @@ module Jsonata
       matcher
     end
 
+    # Converts a string to the form used to compare strings case-insensitively, in the same way as a regex with
+    # the 'i' flag: each character in upper case, unless that would change its length or make a non-ASCII character ASCII
+    # @param str [String] the string to convert
+    # @return [String] the converted string, which has the same length
+    def canonicalize(str)
+      return str.upcase if str.ascii_only?
+
+      # (jsonata-js: builds the result in an array of code units, to save memory)
+      str.each_char.map do |ch|
+        # (Ruby specific) a lone surrogate (invalid UTF-8) is left as it is
+        next ch unless ch.valid_encoding?
+
+        upper = ch.upcase
+        upper.length == 1 && !(ch.ord >= 128 && upper.ord < 128) ? upper : ch
+      end.join
+    end
+
+    # flags recorded for each part of the picture string at each position in the timestamp
+    FAILED = 1 # the rest of the picture string can't be matched from this part at this position
+    VISITED = 2 # a number in words has already been continued from this position (see the words cursor)
+
+    # Match a timestamp against the parts of a picture string, finding the same match as the regex made by
+    # concatenating a capturing group for each part.  Like a backtracking regex engine, it tries the possible matches
+    # of each part in turn, in the same order, until the rest of the timestamp matches the rest of the parts.
+    # Unlike a regex, it never tries to match the rest of the parts from the same part and position twice, so it takes
+    # time proportional to the length of the timestamp times the number of parts, however the picture string is
+    # constructed.  On a timestamp that doesn't match, a regex can take time that grows exponentially with the number
+    # of parts that can match the same characters (a ReDoS attack).  The timestamp's length plus one, times the number of
+    # parts, must be no more than maxMatchSize, which analyseDateTimePicture checks when parsing
+    # @param parts [Array] the parts of the picture string, as generated by generateMatcher
+    # @param timestamp [String] the timestamp to match
+    # @return [Array, nil] the text matching each part, or null if the timestamp doesn't match
+    def match_parts(parts, timestamp)
+      count = parts.length
+      stride = timestamp.length + 1
+      if count.zero?
+        return timestamp.empty? ? [] : nil
+      end
+
+      text = canonicalize(timestamp)
+      # (Ruby specific) the characters of the text, since indexing a non-ASCII Ruby string by character takes time
+      # proportional to the index
+      text_chars = Utils.string_to_array(text)
+      length = text_chars.length
+      memo = Array.new(stride * count, 0)
+      run_ends = {}
+      # (Ruby specific) keyed by the literal String object, since hashing a long Ruby string takes time proportional to
+      # its length every time
+      literal_starts = {}.compare_by_identity
+      # for each part that matches a range of positions, the lowest position tried, plus one (zero if none tried yet)
+      lowest_tried = Array.new(stride * count, 0)
+
+      # whether the literal text occurs at the given position.  All the positions where it occurs are found the first
+      # time, in one pass over the timestamp (Knuth-Morris-Pratt), so that each test takes constant time however long
+      # the literal is
+      literal_at = lambda do |literal, pos|
+        starts = literal_starts[literal]
+        unless starts
+          literal_chars = Utils.string_to_array(literal) # (Ruby specific)
+          # the length of the longest proper prefix of the literal that is also a suffix of each prefix of it
+          overlap = Array.new(literal_chars.length, 0)
+          kk = 0
+          (1...literal_chars.length).each do |ii|
+            kk = overlap[kk - 1] while kk.positive? && literal_chars[ii] != literal_chars[kk]
+            kk += 1 if literal_chars[ii] == literal_chars[kk]
+            overlap[ii] = kk
+          end
+          starts = Array.new(stride, 0)
+          kk = 0
+          (0...length).each do |ii|
+            kk = overlap[kk - 1] while kk.positive? && text_chars[ii] != literal_chars[kk]
+            kk += 1 if text_chars[ii] == literal_chars[kk]
+            if kk == literal_chars.length
+              starts[ii - kk + 1] = 1
+              kk = overlap[kk - 1]
+            end
+          end
+          literal_starts[literal] = starts
+        end
+        starts[pos] == 1
+      end
+
+      # the position after the run of characters from the given set that starts at the given position
+      run_end = lambda do |chars, pos|
+        ends = run_ends[chars]
+        unless ends
+          ends = Array.new(stride, 0)
+          ends[length] = length
+          (length - 1).downto(0) do |ii|
+            ends[ii] = chars.include?(text_chars[ii]) ? ends[ii + 1] : ii
+          end
+          run_ends[chars] = ends
+        end
+        ends[pos]
+      end
+
+      starts_with = lambda do |str, pos|
+        text_chars[pos, str.length]&.join == str
+      end
+
+      # the words (or separator) that a number in words can continue with at the given position, in the order they are tried
+      next_words = lambda do |pos|
+        ch = text_chars[pos]
+        WORDS_BY_INITIAL[ch] || (!ch.nil? && WORD_SEPARATORS.include?(ch) ? [ch] : [])
+      end
+
+      # a cursor for each part, which steps through the positions where that part can end, given where it starts,
+      # in the order that a regex would try them.  Only one cursor per part is ever in use at a time
+      cursors = parts.each_with_index.map do |part, index|
+        base = index * stride
+        if part[:words]
+          # a number in words matches like the regex (?:word1|word2|...|[-, ])+ which tries to continue with
+          # each word in turn before ending at the current position.  So the possible ends are tried in the
+          # order of a depth first search through the words, but each position is only searched from once,
+          # since the ends found by searching from the same position again would already have failed
+          positions = []
+          options = []
+          tried = []
+          depth = 0
+          push = lambda do |pos|
+            positions[depth] = pos
+            options[depth] = next_words.call(pos)
+            tried[depth] = 0
+            depth += 1
+          end
+          next({
+            :start => lambda do |pos|
+              depth = 0
+              push.call(pos) if memo[base + pos].nobits?(VISITED)
+            end,
+            :next  => lambda do
+              while depth.positive?
+                top = depth - 1
+                if tried[top] < options[top].length
+                  word = options[top][tried[top]]
+                  tried[top] += 1
+                  pos = positions[top] + word.length
+                  if starts_with.call(word, positions[top]) && memo[base + pos].nobits?(VISITED)
+                    memo[base + pos] |= VISITED
+                    push.call(pos)
+                  end
+                else
+                  depth -= 1
+                  if top.positive?
+                    return positions[top] # the number has to have at least one word
+                  end
+                end
+              end
+              -1
+            end
+          })
+        end
+        # otherwise the part can end at a single position, or anywhere in a range of positions which are tried from
+        # the highest to the lowest (like a greedy regex).  Ranges that end at the same position share the record of
+        # the lowest position tried, since the higher positions would already have failed
+        low = 0
+        high = -1
+        key = nil
+        first = -1
+        only = lambda do |end_pos|
+          low = high = end_pos
+        end
+        {
+          :start => lambda do |pos|
+            # no possible ends, unless found below
+            low = 0
+            high = -1
+            key = nil
+            first = -1
+            unless part[:literal].nil?
+              only.call(pos + part[:literal].length) if literal_at.call(part[:literal], pos)
+              return
+            end
+            from = pos
+            if part[:prefix]
+              ii = 0
+              while ii < part[:prefix].length
+                return if from == length || !part[:prefix][ii].include?(text_chars[from])
+
+                from += 1
+                ii += 1
+              end
+            end
+            if part[:separator]
+              # the separator isn't one of the characters before it, so they must all be before it
+              head = run_end.call(part[:chars], from)
+              return if head == from || !starts_with.call(part[:separator], head)
+
+              from = head + part[:separator].length
+            end
+            end_pos = run_end.call(part[:chars], from)
+            return if end_pos == from
+
+            if Utils.truthy?(part[:width])
+              # a width that isn't a positive whole number (e.g. from the width modifier [Y,1--2]) can't match anything
+              return if !part[:width].positive? || from + part[:width] > end_pos
+
+              end_pos = from + part[:width]
+            end
+            if part[:minutes] && text_chars[end_pos] == ':' && run_end.call(DIGIT_CHARS, end_pos + 1) >= end_pos + 3
+              # the optional minutes of a timezone (two digits after a colon) are tried before the hours on their
+              # own, as the regex (?::[0-9]{2})? would
+              first = end_pos + 3
+            end
+            if !Utils.truthy?(part[:width]) && !part[:ordinal]
+              key = base + end_pos
+              low = from + 1
+              high = lowest_tried[key].zero? ? end_pos : [end_pos, lowest_tried[key] - 2].min
+              return
+            end
+            # a fixed number of characters, or all of them if followed by an ordinal suffix (which isn't one of them)
+            if !part[:ordinal]
+              only.call(end_pos)
+            elsif ORDINAL_SUFFIXES.include?(text_chars[end_pos, 2]&.join)
+              only.call(end_pos + 2)
+            end
+          end,
+          :next  => lambda do
+            if first != -1
+              end_pos = first
+              first = -1
+              return end_pos
+            end
+            return -1 if high < low
+
+            lowest_tried[key] = high + 1 unless key.nil?
+            high -= 1
+            high + 1 # (jsonata-js: return high--)
+          end
+        }
+      end
+
+      # search for the end of each part in turn, backtracking to the previous part when the current one can't be matched
+      starts = []
+      ends = []
+      depth = 0
+      enter = lambda do |index, pos|
+        starts[index] = pos
+        cursors[index][:start].call(pos)
+        depth = index + 1
+      end
+      enter.call(0, 0)
+      while depth.positive?
+        index = depth - 1
+        end_pos = cursors[index][:next].call
+        if end_pos == -1
+          memo[(index * stride) + starts[index]] |= FAILED
+          depth -= 1
+        elsif index == count - 1
+          if end_pos == length
+            ends[index] = end_pos
+            timestamp_chars = Utils.string_to_array(timestamp) # (Ruby specific)
+            return starts.each_with_index.map { |start, ii| timestamp_chars[start...ends[ii]].join }
+          end
+        elsif memo[((index + 1) * stride) + end_pos].nobits?(FAILED)
+          ends[index] = end_pos
+          enter.call(index + 1, end_pos)
+        end
+      end
+      nil
+    end
+
     # parse a string containing an integer as specified by the picture string
     # @param value [String] the string to parse
     # @param picture [String] the picture string
@@ -1054,10 +1446,8 @@ module Jsonata
       return nil if value.nil?
 
       format_spec = analyse_integer_picture(picture)
-      match_spec = generate_regex(format_spec)
-      # const fullRegex = '^' + matchSpec.regex + '$';
-      # const matcher = new RegExp(fullRegex);
-      # TODO validate input based on the matcher regex
+      match_spec = generate_matcher(format_spec)
+      # TODO validate input using matchParts
       match_spec[:parse].call(value)
     end
 
@@ -1066,12 +1456,11 @@ module Jsonata
     # @param picture [String] the picture string
     # @return [Numeric] the parsed timestamp in millis since the epoch
     def parse_date_time(timestamp, picture)
-      format_spec = analyse_date_time_picture(picture)
-      match_spec = generate_regex(format_spec)
-      full_regex = "\\A#{match_spec[:parts].map { |part| "(#{part[:regex]})" }.join}\\z"
+      format_spec = analyse_date_time_picture(picture, timestamp.length)
+      return nil if format_spec.nil?
 
-      matcher = Regexp.new(full_regex, Regexp::IGNORECASE) # TODO can cache this against the picture
-      info = matcher.match(timestamp)
+      match_spec = generate_matcher(format_spec)
+      info = match_parts(match_spec[:parts], timestamp)
       return nil if info.nil?
 
       # validate what we've just parsed - do we have enough information to create a timestamp?
@@ -1121,8 +1510,8 @@ module Jsonata
       tm_b = 47 # binary 101111
 
       components = {}
-      (1...info.size).each do |i|
-        mpart = match_spec[:parts][i - 1]
+      (0...info.size).each do |i|
+        mpart = match_spec[:parts][i]
         components[mpart[:component]] = mpart[:parse].call(info[i]) if mpart[:parse]
       end
 
