@@ -143,12 +143,26 @@ RSpec.describe Jsonata do
         }
     end
 
-    it 'is raised when a transform with an overridden $clone matches the input through $$' do
+    it 'is raised when a transform matches the input through $$' do
       input = {'a' => {'b' => 1}}
-      expect { Jsonata.evaluate('($clone := function($o) { $o }; $ ~> | [a, $$.a] | {"b": 2} |)', input) }
-        .not_to raise_error
       expect { Jsonata.evaluate('$ ~> | $$.a | {"x": 1} |', input) }
         .to raise_error(Jsonata::Error) { |e| expect(e.code).to eq('D1014') }
+      # an expression-level $clone does not replace the built-in one used by transforms
+      expect { Jsonata.evaluate('($clone := function($o) { $o }; $ ~> | [a, $$.a] | {"b": 2} |)', input) }
+        .to raise_error(Jsonata::Error) { |e| expect(e.code).to eq('D1014') }
+    end
+
+    it 'is not raised when a transform with a host-provided $clone matches the input through $$' do
+      input = {'a' => {'b' => 1}}
+      clone = ->(o) { o }
+      expect { Jsonata.evaluate('$ ~> | [a, $$.a] | {"b": 2} |', input, {:clone => clone}) }
+        .not_to raise_error
+    end
+
+    it 'is raised when the host overrides $clone with a non-function' do
+      expect { Jsonata.evaluate('{} ~> | $ | {"x": 1} |', {}, {:clone => 5}) }
+        .to raise_error(Jsonata::Error) { |e| expect(e.code).to eq('T2013') }
+      expect(Jsonata.evaluate('($clone := 5; {} ~> | $ | {"x": 1} |)', {})).to eq('x' => 1)
     end
   end
 end
