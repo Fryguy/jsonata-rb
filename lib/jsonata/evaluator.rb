@@ -614,7 +614,8 @@ module Jsonata
     # Recurse through descendants
     def recurse_descendants(input, results)
       # this is the equivalent of //* in XPath
-      results.push(input) unless input.kind_of?(Array)
+      # a function is never a descendant, the same as for the single wildcard (*)
+      results.push(input) if !input.kind_of?(Array) && !Utils.function?(input)
       if input.kind_of?(Array)
         input.each do |member|
           recurse_descendants(member, results)
