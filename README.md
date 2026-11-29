@@ -183,8 +183,9 @@ jsonata-js release tag the same tag (if its version matches), including tags tha
 commits later. It does not release the gem; instead, it opens an issue for each new tag that pings the code owners,
 as a reminder to release it.
 
-The steps of both are in `bin/jsonata-js-sync`. With `DRY_RUN=1`, `bin/jsonata-js-sync sync` commits to a local
-`jsonata-js-sync` branch and prints the PR description, and `bin/jsonata-js-sync tag` tags locally, without
+The steps of both are rake tasks in `lib/tasks/`: `rake jsonata_js:sync` (with `rake jsonata_js:sync:check` to see
+whether there is anything to sync) and `rake jsonata_js:tags`. With `DRY_RUN=1`, `rake jsonata_js:sync` commits to
+a local `jsonata-js-sync` branch and prints the PR description, and `rake jsonata_js:tags` tags locally, without
 pushing.
 
 ## Versioning

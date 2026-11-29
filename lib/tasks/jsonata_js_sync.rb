@@ -1,12 +1,10 @@
-#!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# The steps of the jsonata-js sync workflow (.github/workflows/jsonata-js-sync.yaml) and the jsonata-js tags
-# workflow (.github/workflows/jsonata-js-tags.yaml), kept here so they can be read, linted and run locally.
+# The steps of the jsonata-js sync workflow (.github/workflows/jsonata-js-sync.yaml), run by the jsonata_js:sync
+# tasks (jsonata_js_sync.rake).
 #
-#   bin/jsonata-js-sync check  # is there a new jsonata-js commit, or a master commit, that the sync PR lacks?
-#   bin/jsonata-js-sync sync   # port each new jsonata-js commit as its own commit, then push and open the PR
-#   bin/jsonata-js-sync tag    # tag the commits that sync a jsonata-js release tag, and open an issue for each
+#   rake jsonata_js:sync:check  # is there a new jsonata-js commit, or a master commit, that the sync PR lacks?
+#   rake jsonata_js:sync        # port each new jsonata-js commit as its own commit, then push and open the PR
 #
 # `sync` rebases an open sync PR onto master (rebuilding it from master if that conflicts), then for each
 # jsonata-js master commit after the one recorded in the branch: checks the submodule out at that commit, follows
@@ -17,45 +15,26 @@
 # stops, comments on the PR to ping the code owners, and fails the run: when Claude left no changes, the commit is
 # not made (so the next run retries it) and the PR is not made a draft; when it left partial work, that work is
 # committed as an incomplete commit. The sync PR must be merged with "Rebase and merge", so that every
-# jsonata-js commit keeps a matching commit on master, which `tag` can tag (it finds commits by their submodule
-# commit, so the new SHAs do not matter).
+# jsonata-js commit keeps a matching commit on master, which the jsonata_js:tags task can tag (see
+# jsonata_js_tags.rb).
 #
-# `tag` opens an issue for each tag it pushes, pinging the code owners, as nothing else is triggered by the tag
-# (tags pushed with the workflow's token do not trigger workflows) and the gem still has to be released by hand.
-#
-# Results are printed, and written as step outputs to $GITHUB_OUTPUT when it is set. In GitHub Actions, the output
-# for each jsonata-js commit synced is a collapsible log group, ending with its stats (the jsonata-js and port diff
-# stats, and what Claude cost). `sync` reads BASE (the PR base branch) and ANTHROPIC_API_KEY from the environment.
-# DRY_RUN=1 makes `sync` and `tag` work locally (committing to the local jsonata-js-sync branch, or tagging
-# locally) without pushing.
-#
-# This only uses the Ruby standard library, so `check` runs before the workflow sets up Ruby and the bundle.
+# In GitHub Actions, the output for each jsonata-js commit synced is a collapsible log group, ending with its stats
+# (the jsonata-js and port diff stats, and what Claude cost). `sync` reads BASE (the PR base branch) and
+# ANTHROPIC_API_KEY from the environment. With DRY_RUN=1, `sync` commits to the local jsonata-js-sync branch and
+# prints the PR description, without pushing.
 
-require 'fileutils'
-require 'json'
-require 'open3'
+require_relative 'jsonata_js_helpers'
 
-module JsonataJsSync
-  REPO = 'jsonata-js/jsonata'
-  DIR = 'vendor/jsonata-js'
+module JsonataJs
   BRANCH = 'jsonata-js-sync'
-  VERSION_FILE = 'lib/jsonata/version.rb'
   SUMMARY_FILE = 'tmp/jsonata-js-sync-summary.md'
-  CODEOWNERS_FILE = '.github/CODEOWNERS'
-  SHORT_SHA = 8 # the length of abbreviated commit SHAs in commit messages and the PR
   # The trailer marking a commit that needs to be finished by hand; remove it when amending the commit
   INCOMPLETE_TRAILER = 'Sync-Status: incomplete'
   INCOMPLETE_TRAILER_LINE = /^#{Regexp.escape(INCOMPLETE_TRAILER)}$/i
   INCOMPLETE_MARK = "\u274C " # how the PR description marks such commits (a red cross)
   # The trailers that are left out of the commit messages shown in the PR description
   HIDDEN_TRAILERS = /^(Co-Authored-By: .*|#{Regexp.escape(INCOMPLETE_TRAILER)})\n?/i
-  # The model that ports the changes, and the attribution for its commits and PRs; update them together
-  CLAUDE_MODEL = 'claude-opus-5-5'
-  CO_AUTHOR = 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'
-  GENERATED_WITH = "\u{1F916} Generated with [Claude Code](https://claude.com/claude-code) using Claude Opus 5.5"
   API_ERROR_MESSAGE = /\A(Credit balance is too low|Invalid API key|API Error\b)/i
-  BOT_NAME = 'github-actions[bot]'
-  BOT_EMAIL = '41898282+github-actions[bot]@users.noreply.github.com'
   CLAUDE_ALLOWED_TOOLS = [
     'Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(bundle exec:*)', 'Bash(git status:*)', 'Bash(git diff:*)',
     'Bash(git log:*)', 'Bash(git show:*)', "Bash(git -C #{DIR} log:*)", "Bash(git -C #{DIR} diff:*)",
@@ -406,109 +385,6 @@ module JsonataJsSync
     MARKDOWN
   end
 
-  # Tags each commit that syncs a jsonata-js release tag (on jsonata-js master) with the same tag, if this repo does
-  # not have it yet. This checks every tag on every run, so tags jsonata-js adds to older commits are picked up too.
-  def tag(dry_run: ENV['DRY_RUN'] == '1')
-    configure_git unless dry_run
-    run('git', 'submodule', 'update', '--init', DIR)
-    run('git', '-C', DIR, 'fetch', '--quiet', '--tags', 'origin')
-    ours = capture('git', 'tag', '--list').split
-    commits = synced_commits
-    # The oldest jsonata-js commit synced; the tags before it are from before this port started
-    first = capture('git', '-C', DIR, 'merge-base', '--octopus', *commits.keys).strip
-    tagged = []
-    unmatched = []
-
-    capture('git', '-C', DIR, 'tag', '--list', 'v*').split.each do |name|
-      next unless name.match?(/\Av\d+\.\d+\.\d+\z/) && !ours.include?(name)
-
-      upstream = capture('git', '-C', DIR, 'rev-parse', "#{name}^{commit}").strip
-      next unless ancestor?(upstream, 'origin/master')
-
-      commit = commits[upstream]
-      if commit.nil?
-        if !ancestor?(upstream, recorded_commit)
-          puts "jsonata-js #{name} is not synced yet"
-        elsif ancestor?(first, upstream)
-          unmatched << name
-        end
-      elsif (version = version_at(commit)) != name.delete_prefix('v')
-        puts "Not tagging #{name}: #{short(commit)} syncs jsonata-js #{name}, but has version #{version}"
-      else
-        run('git', 'tag', '--annotate', name, '--message', name, commit)
-        run('git', 'push', remote_url, "refs/tags/#{name}") unless dry_run
-        report_tag(name, commit, upstream, dry_run)
-        tagged << "#{name} (#{short(commit)})"
-      end
-    end
-
-    # e.g. tags synced as part of a range, before commits were synced one at a time
-    puts "No commit syncs jsonata-js #{unmatched.join(', ')}, so they cannot be tagged" if unmatched.any?
-    summary = tagged.any? ? "Tagged #{tagged.join(', ')}" : 'No new tags'
-    puts summary
-    File.write(ENV['GITHUB_STEP_SUMMARY'], "#{summary}\n", :mode => 'a') if ENV['GITHUB_STEP_SUMMARY']
-    output(:tags, tagged.map { |t| t.split.first }.join(' '))
-  end
-
-  # Opens an issue about a new tag, pinging the code owners, so that it is noticed and the gem can be released
-  def report_tag(name, commit, upstream, dry_run)
-    title = "Tagged #{name}, syncing jsonata-js #{name}"
-    body = <<~MARKDOWN
-      #{codeowners.join(' ')}
-
-      jsonata-js released [#{name}](https://github.com/#{REPO}/releases/tag/#{name}), so the commit that syncs it was tagged:
-
-      | | |
-      |---|---|
-      | Tag | [`#{name}`](#{repo_url}/tree/#{name}) |
-      | Commit | #{commit} |
-      | jsonata-js commit | #{REPO}@#{upstream} |
-      | Gem version | `#{version_at(commit)}` |
-      | Changes since the previous tag | #{compare_link(name, commit)} |
-
-      The tag does not release the gem. Release it, and then close this issue.
-
-      Created by the [jsonata-js tags workflow run](#{run_url}).
-
-      #{GENERATED_WITH}
-    MARKDOWN
-
-    if dry_run
-      puts "--- Issue: #{title}", body
-    else
-      run('gh', 'issue', 'create', '--title', title, '--body-file', '-', :stdin => body)
-    end
-  end
-
-  # A link comparing a new tag with the newest tag of this repo before its commit, if there is one
-  def compare_link(name, commit)
-    previous = `git describe --tags --abbrev=0 #{commit}^ 2>/dev/null`.strip
-    previous.empty? ? 'none (first tag)' : "[#{previous}...#{name}](#{repo_url}/compare/#{previous}...#{name})"
-  end
-
-  def repo_url
-    server, repo = ENV.values_at('GITHUB_SERVER_URL', 'GITHUB_REPOSITORY')
-    repo ? "#{server}/#{repo}" : capture('gh', 'repo', 'view', '--json', 'url', '--jq', '.url').strip
-  end
-
-  # Maps each jsonata-js commit recorded in this repo's history to the newest commit recording it
-  def synced_commits
-    commits = capture('git', 'rev-list', 'HEAD').split
-    commits.each_slice(500).with_object({}) do |slice, map|
-      recorded = capture('git', 'rev-parse', *slice.map { |c| "#{c}:#{DIR}" }).split
-      slice.zip(recorded).each { |commit, upstream| map[upstream] ||= commit }
-    end
-  end
-
-  # Whether the jsonata-js commit a is an ancestor of (or is) b
-  def ancestor?(a, b)
-    system('git', '-C', DIR, 'merge-base', '--is-ancestor', a, b)
-  end
-
-  def version_at(commit)
-    capture('git', 'show', "#{commit}:#{VERSION_FILE}")[/VERSION = '([^']*)'/, 1]
-  end
-
   def upstream_version(commit)
     JSON.parse(capture('git', '-C', DIR, 'show', "#{commit}:package.json"))['version']
   end
@@ -537,10 +413,6 @@ module JsonataJsSync
     repo == REPO ? nil : repo
   end
 
-  def short(commit)
-    commit[0, SHORT_SHA]
-  end
-
   # A jsonata-js commit reference, which GitHub links to the commit
   def commit_ref(commit)
     "#{REPO}@#{short(commit)}"
@@ -549,18 +421,6 @@ module JsonataJsSync
   # A commit subject as HTML for a <summary> element, where Markdown is not rendered: escaped, with `code` spans
   def summary_html(subject)
     subject.gsub('&', '&amp;').gsub('<', '&lt;').gsub('>', '&gt;').gsub(/`([^`]+)`/, '<code>\\1</code>')
-  end
-
-  # The owners of all files (the * pattern) in CODEOWNERS, to ping in the PR
-  def codeowners
-    return [] unless File.exist?(CODEOWNERS_FILE)
-
-    File.readlines(CODEOWNERS_FILE).map { |l| l.sub(/#.*/, '').split }.select { |pattern, *| pattern == '*' }.flat_map { |_, *o| o }.uniq
-  end
-
-  # The jsonata-js commit recorded in this repo's HEAD
-  def recorded_commit
-    capture('git', 'ls-tree', 'HEAD', DIR).split[2]
   end
 
   # Whether jsonata-js src/ or test/ changed since the recorded commit, i.e. whether there is anything to port
@@ -580,52 +440,4 @@ module JsonataJsSync
   def base_branch
     ENV.fetch('BASE', 'master')
   end
-
-  # The checkout does not keep the token in .git/config (so Claude cannot push), so fetch and push through a URL
-  # with the token. Locally, use origin.
-  def remote_url
-    token, repo = ENV.values_at('GH_TOKEN', 'GITHUB_REPOSITORY')
-    token && repo ? "https://x-access-token:#{token}@github.com/#{repo}.git" : 'origin'
-  end
-
-  def configure_git
-    run('git', 'config', 'user.name', BOT_NAME)
-    run('git', 'config', 'user.email', BOT_EMAIL)
-  end
-
-  def run_url
-    server, repo, id = ENV.values_at('GITHUB_SERVER_URL', 'GITHUB_REPOSITORY', 'GITHUB_RUN_ID')
-    repo ? "#{server}/#{repo}/actions/runs/#{id}" : 'local run'
-  end
-
-  def output(name, value)
-    puts "#{name}=#{value}"
-    File.write(ENV['GITHUB_OUTPUT'], "#{name}=#{value}\n", :mode => 'a') if ENV['GITHUB_OUTPUT']
-    value
-  end
-
-  # Commands are not echoed, and failures do not print them in full, as fetch and push URLs contain the token
-  def capture(*cmd)
-    out, status = Open3.capture2(*cmd)
-    abort("#{cmd.first} #{cmd[1]} failed") unless status.success?
-    out
-  end
-
-  def run(*cmd, stdin: nil)
-    if stdin
-      out, status = Open3.capture2(*cmd, :stdin_data => stdin)
-      print(out)
-      ok = status.success?
-    else
-      ok = system(*cmd)
-    end
-    abort("#{cmd.first} #{cmd[1]} failed") unless ok
-  end
 end
-
-# Write output immediately, so that it stays in order with the output of the commands run (e.g. within log groups)
-$stdout.sync = true
-
-command = ARGV.first
-abort "usage: #{$PROGRAM_NAME} check|sync|tag" unless %w[check sync tag].include?(command)
-JsonataJsSync.public_send(command)
