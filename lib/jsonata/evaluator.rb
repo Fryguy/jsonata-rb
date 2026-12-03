@@ -1016,7 +1016,13 @@ module Jsonata
 
       focus = Focus.new(environment, input)
       # the `focus` is passed in as the `this` for the invoked function
-      focus.sort(lhs, comparator)
+      result = focus.sort(lhs, comparator)
+      if is_tuple_sort
+        result = JArray.new(result) unless result.kind_of?(JArray) # (Ruby specific)
+        result.tuple_stream = true
+      end
+
+      result
     end
 
     # Collects the objects and arrays that make up a value, by following their own properties
