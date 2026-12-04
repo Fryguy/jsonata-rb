@@ -969,7 +969,9 @@ module Jsonata
     # be invoked by the trampoline loop during function application.
     # This enables tail-recursive functions to be written without growing the stack
     def tail_call_optimize(expr)
-      if expr[:type] == 'function' && !expr[:predicate]
+      if expr[:predicate] || expr[:group] || expr[:keep_array]
+        expr
+      elsif expr[:type] == 'function'
         thunk = {:type => 'lambda', :thunk => true, :arguments => [], :position => expr[:position]}
         thunk[:body] = expr
         thunk

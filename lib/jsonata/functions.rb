@@ -1298,7 +1298,7 @@ module Jsonata
         arg.each do |item|
           result = append(result, spread(item))
         end
-      elsif arg.kind_of?(Hash)
+      elsif arg.kind_of?(Hash) && !Utils.function?(arg)
         Utils.keys(arg).each do |key|
           result.push({key => arg[key]})
         end
