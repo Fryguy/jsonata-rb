@@ -29,8 +29,11 @@ module TestSuite
       JSON.parse(text)
     rescue JSON::ParserError
       # Ruby's JSON parser rejects lone UTF-16 surrogates, so escape them such that they are passed
-      # through to the JSONata tokenizer as \uXXXX escape sequences
-      escaped = text.gsub(/\\u(d[89ab]\h\h)(?!\\ud[c-f])|(?<!\\ud[89ab]\h\h)\\u(d[c-f]\h\h)/i) { "\\\\u#{$1 || $2}" }
+      # through to the JSONata tokenizer as \uXXXX escape sequences (escaped backslashes are matched first,
+      # and left as they are, so that an escaped backslash followed by uXXXX is not taken as a \uXXXX escape)
+      escaped = text.gsub(/\\\\|\\u(d[89ab]\h\h)(?!\\ud[c-f])|(?<!\\ud[89ab]\h\h)\\u(d[c-f]\h\h)/i) do |match|
+        $1 || $2 ? "\\\\u#{$1 || $2}" : match
+      end
       decode_lone_surrogates(JSON.parse(escaped))
     end
   rescue JSON::ParserError => e

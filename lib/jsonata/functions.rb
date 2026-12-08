@@ -109,19 +109,87 @@ module Jsonata
       # undefined inputs always return undefined
       return nil if str.nil?
 
-      str_array = Utils.string_to_array(str)
-      str_length = str_array.length
+      str_length = code_point_length(str)
 
       start = 0 if (str_length + start).negative?
 
+      end_pos = str_length
       unless length.nil?
         return '' if length <= 0
 
         end_pos = start >= 0 ? start + length : str_length + start + length
-        return Utils.js_slice(str_array, start, end_pos).join
       end
 
-      Utils.js_slice(str_array, start).join
+      from = slice_index(start, str_length)
+      to = slice_index(end_pos, str_length)
+      from < to ? code_point_substring(str, from, to) : ''
+    end
+
+    # Returns the index that Array.prototype.slice uses for a start or end argument
+    # @param index [Numeric] the argument, which counts back from the end if it is negative
+    # @param length [Numeric] the length of the array
+    # @return [Numeric] the index, from 0 to the length
+    def slice_index(index, length)
+      # (Ruby specific) Float#ceil and Float#floor raise FloatDomainError for an infinite index
+      index = index.negative? ? index.ceil : index.floor if index.finite?
+      index.negative? ? [length + index, 0].max : [index, length].min
+    end
+
+    # Returns the number of UTF-16 code units taken by the character at a position in a string
+    #
+    # (Ruby specific) Ruby strings are UTF-8, so this returns the number of bytes taken by the character at a
+    # byte position, which is given by its first byte. A surrogate pair is a single four byte character in Ruby
+    # (see Parser), and a lone surrogate is three (invalid) bytes (see Utils.from_char_code), so that it counts
+    # as one character, as in jsonata-js.
+    # @param str [String] the string
+    # @param offset [Integer] the position, in code units, of the character
+    # @return [Integer] 2 if a surrogate pair starts at the position, otherwise 1
+    def char_units(str, offset)
+      code = str.getbyte(offset)
+      if code >= 0xF0
+        4
+      elsif code >= 0xE0
+        3
+      elsif code >= 0xC0
+        2
+      else
+        1
+      end
+    end
+
+    # Returns the number of characters (Unicode code points) in a string, counting an unpaired surrogate as a
+    # character, as iterating over the string does
+    # @param str [String] the string
+    # @return [Integer] the number of characters
+    def code_point_length(str)
+      # (Ruby specific) a string without lone surrogates is counted natively
+      return str.length if str.valid_encoding?
+
+      count = 0
+      offset = 0
+      while offset < str.bytesize
+        count += 1
+        offset += char_units(str, offset)
+      end
+      count
+    end
+
+    # Returns the characters (Unicode code points) of a string from one index up to, but not including, another
+    # @param str [String] the string
+    # @param from [Integer] the index of the first character, at least 0
+    # @param to [Integer] the index after the last character, greater than from and at most the number of characters
+    # @return [String] the characters
+    def code_point_substring(str, from, to)
+      # (Ruby specific) a string without lone surrogates is sliced natively
+      return str[from...to] if str.valid_encoding?
+
+      begin_pos = 0
+      offset = 0
+      (0...to).each do |index|
+        begin_pos = offset if index == from
+        offset += char_units(str, offset)
+      end
+      str.byteslice(begin_pos, offset - begin_pos)
     end
 
     # Create substring up until a character
@@ -183,7 +251,7 @@ module Jsonata
       # undefined inputs always return undefined
       return nil if str.nil?
 
-      Utils.string_to_array(str).length
+      code_point_length(str)
     end
 
     # Normalize and trim whitespace within a string
@@ -225,8 +293,8 @@ module Jsonata
         # limit imposed by the range operator (see error D2014)
         raise Jsonata::Error.new('D2016', :value => pad_length) if pad_length > 1e7
 
-        padding = char * pad_length
-        padding = substring(padding, 0, pad_length) if char.length > 1
+        char_length = length(char)
+        padding = (char * (pad_length / char_length).floor) + substring(char, 0, pad_length % char_length)
         if width.positive?
           str + padding
         else
