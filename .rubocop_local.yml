@@ -37,6 +37,9 @@ Style/MultilineBlockChain:
   Enabled: false
 Style/MultipleComparison:
   Enabled: false
+# e.g. fitTable in signature.js chooses the next fit and compares it in one expression.
+Style/NestedTernaryOperator:
+  Enabled: false
 Style/NegatedIfElseCondition:
   Enabled: false
 Style/Next:
