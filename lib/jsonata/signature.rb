@@ -21,6 +21,9 @@ module Jsonata
 
     Param = Struct.new(:regex, :type, :array, :context, :context_regex, :subtype)
 
+    # (jsonata-js: the object literal returned by toAtom)
+    Atom = Struct.new(:mask, :min, :max, :lazy) # rubocop:disable Lint/StructNewOverride
+
     attr_reader :definition
 
     # Parses a function signature definition and returns a validation function
@@ -104,19 +107,20 @@ module Jsonata
         position += 1
       end
       regex_str = "^#{@params.map { |p| "(#{p.regex})" }.join}$"
-      @regex = Regexp.new(regex_str)
+      Regexp.new(regex_str)
+      @atoms = @params.map { |p| to_atom(p) }
     end
 
     def validate(args, context)
       supplied_sig = args.map { |arg| get_symbol(arg) }.join
-      is_valid = @regex.match(supplied_sig)
+      is_valid = match_atoms(@atoms, supplied_sig, true)
       throw_validation_error(args, supplied_sig) unless is_valid
 
       validated_args = []
       arg_index = 0
       @params.each_with_index do |param, index|
         arg = args[arg_index]
-        match = is_valid[index + 1]
+        match = is_valid[index]
         if match == ''
           if param.context && param.context_regex
             # substitute context value for missing arg
@@ -213,23 +217,129 @@ module Jsonata
     end
 
     def throw_validation_error(bad_args, bad_sig)
-      # to figure out where this went wrong we need apply each component of the
-      # regex to each argument until we get to the one that fails to match
-      partial_pattern = '^'
-      good_to = 0
-      @params.each do |param|
-        partial_pattern += param.regex
-        match = Regexp.new(partial_pattern).match(bad_sig)
-        if match.nil?
-          # failed here
-          raise Jsonata::Error.new('T0410', :value => bad_args[good_to], :index => good_to + 1)
+      # the error is at the first argument that the parameters before it can't take
+      low = 0
+      high = @atoms.length
+      while low < high
+        middle = (low + high) / 2
+        if match_atoms(@atoms[0, middle + 1], bad_sig, false).nil?
+          high = middle
+        else
+          low = middle + 1
         end
-
-        good_to = match[0].length
       end
-      # if it got this far, it's probably because of extraneous arguments (we
-      # haven't added the trailing '$' in the regex yet.
+      good_to = low.zero? ? 0 : match_atoms(@atoms[0, low], bad_sig, false).join.length
       raise Jsonata::Error.new('T0410', :value => bad_args[good_to], :index => good_to + 1)
+    end
+
+    # Describes the regular expression of a parameter as an atom: a bitmask of the symbols that it accepts, how many it
+    # takes, and whether it takes as few as it can (lazy) rather than as many
+    # @param param [Param] the parameter
+    # @return [Atom] the atom
+    def to_atom(param)
+      bracketed = param.regex[0] == '['
+      end_pos = bracketed ? param.regex.index(']') + 1 : 1
+      quantifier = param.regex[end_pos..]
+      symbols = bracketed ? param.regex[1...(end_pos - 1)] : param.regex[0]
+      mask = 0
+      symbols.length.times do |i|
+        mask |= symbol_bit(symbols, i)
+      end
+      Atom.new(
+        mask,
+        quantifier[0] == '?' ? 0 : 1,
+        quantifier[0] == '+' ? Float::INFINITY : 1,
+        quantifier[1] == '?'
+      )
+    end
+
+    # Matches the symbols of the arguments to atoms as the regular expression of the atoms would, but without
+    # backtracking: each atom takes the longest run of symbols (or the shortest, if it is lazy) that leaves a match for
+    # the atoms after it
+    # @param atoms [Array] the atoms
+    # @param symbols [String] the symbols of the arguments
+    # @param to_end [Boolean] true if the atoms must match all of the symbols
+    # @return [Array, nil] the symbols that each atom matched, or null if the atoms don't match
+    def match_atoms(atoms, symbols, to_end)
+      matched = take_runs(atoms, symbols, to_end)
+      if matched.nil?
+        fits = fit_table(atoms, symbols, to_end)
+        if fits[0][0] == 1
+          matched = take_runs(atoms, symbols, to_end, fits)
+        end
+      end
+      matched
+    end
+
+    # Gives each atom in turn the run of symbols that it prefers: the longest, or the shortest if it is lazy, or, given a
+    # table of where the atoms fit, the longest or shortest that leaves a match for the atoms after it
+    # @param atoms [Array] the atoms
+    # @param symbols [String] the symbols of the arguments
+    # @param to_end [Boolean] true if the atoms must match all of the symbols
+    # @param fits [Array] the table that fitTable makes
+    # @return [Array, nil] the symbols that each atom took, or null if they don't match
+    def take_runs(atoms, symbols, to_end, fits = nil)
+      matched = []
+      start = 0
+      atoms.each_with_index do |atom, i|
+        longest = start
+        longest += 1 while longest - start < atom.max && accepts(atom, symbols, longest)
+        return nil if longest - start < atom.min
+
+        end_pos = atom.lazy ? start + atom.min : longest
+        # (jsonata-js: !fits[i + 1][end] - a 0 entry is truthy in Ruby)
+        end_pos += atom.lazy ? 1 : -1 while fits && fits[i + 1][end_pos] != 1
+        matched.push(symbols[start...end_pos])
+        start = end_pos
+      end
+      !to_end || start == symbols.length ? matched : nil
+    end
+
+    # Makes a table of where atoms fit: for each atom, and each position in the symbols, whether that atom and the
+    # atoms after it match the symbols from that position
+    # @param atoms [Array] the atoms
+    # @param symbols [String] the symbols of the arguments
+    # @param to_end [Boolean] true if the atoms must match all of the symbols
+    # @return [Array] for each atom, and one more for the end, a Uint8Array of the positions
+    def fit_table(atoms, symbols, to_end)
+      length = symbols.length
+      fits = Array.new(atoms.length + 1)
+      # (jsonata-js: new Uint8Array(length + 1))
+      fits[atoms.length] = Array.new(length + 1, 0)
+      (0..length).each do |p|
+        fits[atoms.length][p] = !to_end || p == length ? 1 : 0
+      end
+      (atoms.length - 1).downto(0) do |i|
+        atom = atoms[i]
+        run = 0
+        next_fit = length + 1
+        next_fit_after = length + 1
+        fits[i] = Array.new(length + 1, 0)
+        length.downto(0) do |p|
+          next_fit_after = next_fit
+          next_fit = p if fits[i + 1][p] == 1
+          run = accepts(atom, symbols, p) ? run + 1 : 0
+          fits[i][p] = (atom.min.zero? ? next_fit : next_fit_after) <= p + [atom.max, run].min ? 1 : 0
+        end
+      end
+      fits
+    end
+
+    # Tests whether an atom accepts the symbol at a position
+    # @param atom [Atom] the atom
+    # @param symbols [String] the symbols of the arguments
+    # @param position [Integer] the position
+    # @return [Boolean] true if there is a symbol at the position, and the atom accepts it
+    def accepts(atom, symbols, position)
+      position < symbols.length && atom.mask.anybits?(symbol_bit(symbols, position))
+    end
+
+    # Gives the bit of a symbol, a lowercase letter, in the bitmasks of atoms
+    # @param symbols [String] symbols
+    # @param position [Integer] the position of the symbol
+    # @return [Integer] the bit
+    def symbol_bit(symbols, position)
+      1 << (symbols[position].ord - 97)
     end
   end
 end
