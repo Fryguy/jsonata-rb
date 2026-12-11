@@ -931,7 +931,7 @@ module Jsonata
       end
       # bullet 12:
       decimal_pos = string_value.index(decimal_separator)
-      if !pic[:picture].include?(decimal_separator) || decimal_pos == string_value.length - 1
+      if decimal_pos == string_value.length - 1
         string_value = string_value[0...-1]
       end
       # bullet 13:
