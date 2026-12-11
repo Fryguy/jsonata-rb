@@ -1105,9 +1105,9 @@ module Jsonata
               # months
               MONTHS.each_with_index do |name, index|
                 if part[:width] && part[:width][:max]
-                  lookup[name[0, part[:width][:max]]] = index + 1
+                  lookup[canonicalize(name[0, part[:width][:max]])] = index + 1
                 else
-                  lookup[name] = index + 1
+                  lookup[canonicalize(name)] = index + 1
                 end
               end
             elsif part[:component] == 'F'
@@ -1116,19 +1116,20 @@ module Jsonata
                 next unless index.positive?
 
                 if part[:width] && part[:width][:max]
-                  lookup[name[0, part[:width][:max]]] = index
+                  lookup[canonicalize(name[0, part[:width][:max]])] = index
                 else
-                  lookup[name] = index
+                  lookup[canonicalize(name)] = index
                 end
               end
             elsif part[:component] == 'P'
-              lookup['am'] = lookup['AM'] = 0
-              lookup['pm'] = lookup['PM'] = 1
+              lookup['AM'] = 0
+              lookup['PM'] = 1
             else
               # unsupported 'name' option for this component
               raise Jsonata::Error.new('D3133', :value => part[:component])
             end
-            res[:parse] = ->(value) { lookup[value] }
+            # the timestamp is matched case-insensitively, so [MN] and [Mn] read 'APRIL' and 'april'
+            res[:parse] = ->(value) { lookup[canonicalize(value)] }
           end
           res[:component] = part[:component]
           res
