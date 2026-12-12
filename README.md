@@ -4,7 +4,7 @@ A Ruby port of [jsonata-js](https://github.com/jsonata-js/jsonata), the referenc
 [JSONata](http://jsonata.org/) - a lightweight query and transformation language for JSON data.
 
 [![Gem Version](https://badge.fury.io/rb/jsonata.svg)](http://badge.fury.io/rb/jsonata)
-[![CI](https://github.com/Fryguy/jsonata-rb/actions/workflows/ci.yaml/badge.svg)](https://github.com/Fryguy/jsonata-rb/actions/workflows/ci.yaml)
+[![CI](https://github.com/ManageIQ/jsonata-rb/actions/workflows/ci.yaml/badge.svg)](https://github.com/ManageIQ/jsonata-rb/actions/workflows/ci.yaml)
 
 This is a faithful, file-by-file port of the JavaScript implementation, and it is tested against the
 jsonata-js test suite itself (included as a git submodule), so it supports the full JSONata language and
